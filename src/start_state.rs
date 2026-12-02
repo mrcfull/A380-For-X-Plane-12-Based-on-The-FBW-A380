@@ -371,6 +371,19 @@ pub fn name(state: StartState) -> &'static str {
     }
 }
 
+pub fn apply_cold_gate_start(
+    state: StartState,
+    situation: &Situation,
+    forced: Option<StartState>,
+    cold_gate_start: bool,
+) -> (StartState, bool) {
+    if forced.is_none() && state == StartState::Taxi && situation.ground_speed_kt < 1. && cold_gate_start {
+        (StartState::Apron, true)
+    } else {
+        (state, false)
+    }
+}
+
 /// Decide the start state from X-Plane, write `A32NX_START_STATE` as the
 /// flight file would, and log why.
 pub fn detect<V: VariableRegistry + SimulatorReaderWriter>(xplm: &Xplm, vars: &mut V) -> StartState {
@@ -378,10 +391,14 @@ pub fn detect<V: VariableRegistry + SimulatorReaderWriter>(xplm: &Xplm, vars: &m
     let override_text = std::fs::read_to_string(override_path()).ok();
     let forced = override_text.as_deref().and_then(parse_override);
     let forced_turnaround = override_text.as_deref().is_some_and(parse_turnaround);
-    let mut state = classify(&situation, forced);
-    if forced.is_none() && state == StartState::Taxi && situation.ground_speed_kt < 1. && crate::app_settings::load_now().cold_gate_start {
+    let (state, overrode) = apply_cold_gate_start(
+        classify(&situation, forced),
+        &situation,
+        forced,
+        crate::app_settings::load_now().cold_gate_start,
+    );
+    if overrode {
         crate::log("start state: X-Plane started the engines at a gate or stand; starting cold and dark instead (xphfbw.coldGateStart)");
-        state = StartState::Apron;
     }
     let id = vars.get("START_STATE".to_owned());
     vars.write(&id, state.into());
@@ -566,6 +583,11 @@ mod tests {
         // Lined up on a runway is a runway start even when X-Plane spawned the engines stopped.
         assert_eq!(classify(&Situation { on_runway: true, ..ground(false) }, None), StartState::Runway);
         assert_eq!(classify(&ground(false), Some(StartState::Hangar)), StartState::Hangar);
+        // With "Start with engines running" at a gate (0 kt), the default keeps engines running (Taxi)
+        // and only overrides to Apron when xphfbw.coldGateStart is explicitly enabled.
+        let gate_running = ground(true);
+        assert_eq!(apply_cold_gate_start(classify(&gate_running, None), &gate_running, None, false), (StartState::Taxi, false));
+        assert_eq!(apply_cold_gate_start(classify(&gate_running, None), &gate_running, None, true), (StartState::Apron, true));
     }
 
     #[test]

@@ -310,7 +310,7 @@ fn native_displays_unix(manifest: &Path, profile: &str, profile_dir: &Path, libr
         let src_arg = src.to_string_lossy().to_string();
         run(&[
             "-S", &src_arg, "-B", &build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DA380_GPU=ON",
-            &format!("-DA380_SKIA_ROOT={skia_root}"), &format!("-DA380_SKIA_LIB_DIR_LINUX={skia_lib}"),
+            &format!("-DA380_SKIA_ROOT={skia_root}"), &format!("-DA380_SKIA_LIB_DIR={skia_lib}"), &format!("-DA380_SKIA_LIB_DIR_LINUX={skia_lib}"),
         ]);
     }
     run(&["--build", &build, "--target", "a380_displays"]);

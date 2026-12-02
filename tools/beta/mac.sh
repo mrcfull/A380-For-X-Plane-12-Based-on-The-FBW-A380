@@ -422,6 +422,36 @@ if [ "$RELEASE_MODE" != none ]; then
   [ -d "$AIRCRAFT/plugins/fbw_a380_systems" ] || stop "the install finished but the aircraft is missing. The whole log is $LOG"
 fi
 
+# Ensure SASL runtime binaries and init scripts are installed (never overwriting data/modules/main.lua or configuration.ini).
+if [ ! -f "$AIRCRAFT/plugins/sasl/64/$XPL" ] || [ ! -f "$AIRCRAFT/plugins/sasl/data/init/initMain.lua" ]; then
+  say "      Installing missing SASL 3 runtime into plugins/sasl..."
+  SASL_URL="https://1-sim.com/files/SASL-v3.23.3.zip"
+  SASL_SHA256="f48d71adde3244e091c561ac6f9892b1dead3d98508d779ffb538224a50cceec"
+  SASL_STAGE="$WORK/sasl_stage"
+  rm -rf "$SASL_STAGE"
+  mkdir -p "$SASL_STAGE" "$AIRCRAFT/plugins/sasl/64" "$AIRCRAFT/plugins/sasl/data"
+  run "SASL download failed" curl -fsSL "$SASL_URL" -o "$SASL_STAGE/sasl.zip"
+  if command -v shasum > /dev/null 2>&1; then
+    got_sha="$(shasum -a 256 "$SASL_STAGE/sasl.zip" | awk '{print $1}')"
+  else
+    got_sha="$(sha256sum "$SASL_STAGE/sasl.zip" | awk '{print $1}')"
+  fi
+  [ "$got_sha" = "$SASL_SHA256" ] || stop "SASL checksum mismatch ($got_sha != $SASL_SHA256)"
+  if command -v unzip > /dev/null 2>&1; then
+    run "SASL extract failed" unzip -q "$SASL_STAGE/sasl.zip" -d "$SASL_STAGE/out"
+  else
+    run "SASL extract failed" python3 -m zipfile -e "$SASL_STAGE/sasl.zip" "$SASL_STAGE/out"
+  fi
+  cp -R "$SASL_STAGE/out/SASLFree/64/." "$AIRCRAFT/plugins/sasl/64/"
+  cp -R "$SASL_STAGE/out/SASLFree/data/init" "$AIRCRAFT/plugins/sasl/data/"
+  cp -R "$SASL_STAGE/out/SASLFree/data/api" "$AIRCRAFT/plugins/sasl/data/"
+  cp -R "$SASL_STAGE/out/SASLFree/data/components" "$AIRCRAFT/plugins/sasl/data/"
+  cp "$SASL_STAGE/out/SASLFree/version.txt" "$AIRCRAFT/plugins/sasl/version.txt"
+  chmod +x "$AIRCRAFT/plugins/sasl/64/$XPL" 2>/dev/null || true
+  [ "$OS" = mac ] && xattr -dr com.apple.quarantine "$AIRCRAFT/plugins/sasl" >> "$LOG" 2>&1 || true
+  rm -rf "$SASL_STAGE"
+fi
+
 step "Getting the native screens..."
 # The C++ screens (no display app needed): a library built for this system, from the latest release.
 NATIVE_LIB=""
@@ -506,6 +536,22 @@ run "the fonts could not be staged" cp -R "$ASSETS/Fonts/." "$STAGE/html_ui/Font
 run "the images could not be staged" cp -R "$ASSETS/Images/." "$STAGE/html_ui/Images/"
 run "our pages could not be staged" cp -R "$SRC/html_ui/." "$STAGE/html_ui/"
 run "the screens could not be installed" cp -R "$STAGE/html_ui/." "$AIRCRAFT/html_ui/"
+if [ ! -f "$AIRCRAFT/html_ui/Fonts/fbw-a380x/A380X_FCU.ttf" ]; then
+  FCU_FONT_URL="https://raw.githubusercontent.com/flybywiresim/aircraft/607e0612d63e81ac7a4942cdb1b6f181c73cab60/fbw-a380x/src/base/flybywire-aircraft-a380-842/html_ui/Fonts/fbw-a380x/A380X_FCU.ttf"
+  FCU_FONT_SHA256="fab287f184145206289a04085758e1a6f19c8330b89649ba7fc59f072c049490"
+  mkdir -p "$AIRCRAFT/html_ui/Fonts/fbw-a380x"
+  if curl -fsSL "$FCU_FONT_URL" -o "$WORK/A380X_FCU.ttf" >> "$LOG" 2>&1; then
+    got_font_sha="$( (command -v shasum >/dev/null 2>&1 && shasum -a 256 "$WORK/A380X_FCU.ttf" || sha256sum "$WORK/A380X_FCU.ttf") | awk '{print $1}')"
+    if [ "$got_font_sha" = "$FCU_FONT_SHA256" ]; then
+      cp "$WORK/A380X_FCU.ttf" "$AIRCRAFT/html_ui/Fonts/fbw-a380x/A380X_FCU.ttf"
+    else
+      say "      WARNING: A380X_FCU.ttf checksum mismatch ($got_font_sha); skipping."
+    fi
+    rm -f "$WORK/A380X_FCU.ttf"
+  else
+    say "      WARNING: could not download A380X_FCU.ttf; see $LOG"
+  fi
+fi
 for json in "$INSTRUMENTS"/*.json; do
   [ -f "$json" ] && cp "$json" "$AIRCRAFT/"
 done

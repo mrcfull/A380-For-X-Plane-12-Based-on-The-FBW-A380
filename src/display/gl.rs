@@ -546,6 +546,8 @@ pub struct Renderer {
     atlas_texture: c_int,
     atlas_size: u32,
     atlas_generation: u64,
+    atlas_rgba: bool,
+    has_vao: bool,
     /// X-Plane texture ids for images, by image index.
     images: Vec<c_int>,
     /// Native images by id: texture, and the generation and size it holds.
@@ -623,6 +625,13 @@ impl Renderer {
     /// what the checkbox's own tooltip promises.
     pub fn new(xp: AvionicsApi) -> Result<Self, String> {
         let gl = unsafe { Fns::load()? };
+        let has_vao = unsafe {
+            while (gl.get_error)() != GL_NO_ERROR {}
+            (gl.bind_vertex_array)(0);
+            let ok = (gl.get_error)() == GL_NO_ERROR;
+            while (gl.get_error)() != GL_NO_ERROR {}
+            ok
+        };
         let safe_mode = display_safe_mode();
         let mut r = Renderer {
             gl,
@@ -631,6 +640,8 @@ impl Renderer {
             atlas_texture: 0,
             atlas_size: 0,
             atlas_generation: 0,
+            atlas_rgba: false,
+            has_vao,
             images: Vec::new(),
             natives: HashMap::new(),
             native_textures: Vec::new(),
@@ -791,39 +802,68 @@ impl Renderer {
             if self.atlas_texture == 0 {
                 self.atlas_texture = self.new_texture();
             }
+            // Drain any pre-existing GL error (e.g. from X-Plane or VAO unbind on a compatibility context)
+            // so we do not misattribute it to the atlas upload below.
+            check_upload_errors(gl, &mut self.gl_error_warned, "pre-upload GL state");
             (self.xp.bind_texture)(self.atlas_texture, 0);
-            (gl.tex_image)(GL_TEXTURE_2D, 0, GL_ALPHA8, atlas.size as c_int, atlas.size as c_int, 0, GL_ALPHA, GL_UNSIGNED_BYTE, atlas.pixels.as_ptr().cast());
+            if !self.atlas_rgba {
+                (gl.tex_image)(GL_TEXTURE_2D, 0, GL_ALPHA8, atlas.size as c_int, atlas.size as c_int, 0, GL_ALPHA, GL_UNSIGNED_BYTE, atlas.pixels.as_ptr().cast());
+                if (gl.get_error)() != GL_NO_ERROR {
+                    while (gl.get_error)() != GL_NO_ERROR {}
+                    self.atlas_rgba = true;
+                }
+            }
+            if self.atlas_rgba {
+                let mut rgba = Vec::with_capacity(atlas.pixels.len() * 4);
+                for &a in &atlas.pixels {
+                    rgba.extend_from_slice(&[255, 255, 255, a]);
+                }
+                (gl.tex_image)(GL_TEXTURE_2D, 0, GL_RGBA8, atlas.size as c_int, atlas.size as c_int, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_ptr().cast());
+            }
             self.texture_parameters(GL_LINEAR, 1);
             self.atlas_size = atlas.size;
             self.atlas_generation = atlas.generation;
             atlas.dirty = None;
-            // The call most worth checking in this file: GL_ALPHA / GL_ALPHA8
-            // is a single-channel legacy format removed from core-profile
-            // OpenGL. If X-Plane ever hands a plugin a core context instead
-            // of the compatibility one this whole renderer assumes, this is
-            // where it would first show -- as a rejected atlas upload, while
-            // the images and native textures below (GL_RGBA8, never legacy)
-            // keep working. That alone would not explain text surviving
-            // (glyphs share this same atlas texture), but a texture that
-            // fails here can be left holding whatever the driver had bound
-            // before it, so partial/stale sampling is not ruled out either;
-            // this makes that visible instead of silent.
-            check_upload_errors(gl, &mut self.gl_error_warned, "atlas texture upload (GL_ALPHA8)");
+            check_upload_errors(
+                gl,
+                &mut self.gl_error_warned,
+                if self.atlas_rgba { "atlas texture upload (GL_RGBA8)" } else { "atlas texture upload (GL_ALPHA8)" },
+            );
         } else if let Some((first, last)) = atlas.dirty.take() {
             (self.xp.bind_texture)(self.atlas_texture, 0);
             let row = (first * atlas.size) as usize;
-            (gl.tex_sub_image)(
-                GL_TEXTURE_2D,
-                0,
-                0,
-                first as c_int,
-                atlas.size as c_int,
-                (last - first) as c_int,
-                GL_ALPHA,
-                GL_UNSIGNED_BYTE,
-                atlas.pixels[row..].as_ptr().cast(),
-            );
-            check_upload_errors(gl, &mut self.gl_error_warned, "atlas texture sub-upload (GL_ALPHA)");
+            let count = ((last - first) * atlas.size) as usize;
+            if self.atlas_rgba {
+                let mut rgba = Vec::with_capacity(count * 4);
+                for &a in &atlas.pixels[row..row + count] {
+                    rgba.extend_from_slice(&[255, 255, 255, a]);
+                }
+                (gl.tex_sub_image)(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    first as c_int,
+                    atlas.size as c_int,
+                    (last - first) as c_int,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    rgba.as_ptr().cast(),
+                );
+                check_upload_errors(gl, &mut self.gl_error_warned, "atlas texture sub-upload (GL_RGBA)");
+            } else {
+                (gl.tex_sub_image)(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    first as c_int,
+                    atlas.size as c_int,
+                    (last - first) as c_int,
+                    GL_ALPHA,
+                    GL_UNSIGNED_BYTE,
+                    atlas.pixels[row..].as_ptr().cast(),
+                );
+                check_upload_errors(gl, &mut self.gl_error_warned, "atlas texture sub-upload (GL_ALPHA)");
+            }
         }
         for batch in &mesh.batches {
             if let Paint::Image(i) = batch.paint {
@@ -920,7 +960,9 @@ impl Renderer {
             let gl = &self.gl;
             let scissor_was_on = (gl.is_enabled)(GL_SCISSOR_TEST) != 0;
             (gl.use_program)(0);
-            (gl.bind_vertex_array)(0);
+            if self.has_vao {
+                (gl.bind_vertex_array)(0);
+            }
             self.upload(gpu, stream, mesh, res, natives);
             let gl = &self.gl;
             (self.xp.set_graphics_state)(0, 0, 0, 0, 1, 0, 0);
@@ -1472,7 +1514,9 @@ impl Renderer {
             let gl = &self.gl;
             let scissor_was_on = (gl.is_enabled)(GL_SCISSOR_TEST) != 0;
             (gl.use_program)(0);
-            (gl.bind_vertex_array)(0);
+            if self.has_vao {
+                (gl.bind_vertex_array)(0);
+            }
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, target.framebuffer);
             let [vx, vy, vw, vh] = target.viewport;
             (gl.viewport)(vx, vy, vw, vh);
@@ -2062,7 +2106,9 @@ impl Renderer {
             (self.gl.viewport)(x, y, w, h);
             (self.gl.disable)(GL_SCISSOR_TEST);
             (self.gl.use_program)(0);
-            (self.gl.bind_vertex_array)(0);
+            if self.has_vao {
+                (self.gl.bind_vertex_array)(0);
+            }
         }
     }
 

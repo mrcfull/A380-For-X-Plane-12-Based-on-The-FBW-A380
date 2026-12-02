@@ -1235,7 +1235,19 @@ fn install_sasl(zip_path: &Path, dst: &Path) -> Result<usize, String> {
         }
         let mut w = std::fs::File::create(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         std::io::copy(&mut f, &mut w).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        if rel.ends_with(".xpl") || rel.ends_with(".so") || rel.ends_with(".dylib") {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
+        }
         n += 1;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(dst)
+            .status();
     }
     Ok(n)
 }
@@ -1796,6 +1808,35 @@ mod tests {
         assert_eq!(fetch_unless_present("http://127.0.0.1:9/unreachable", &sha, &path), Ok(false));
         std::fs::write(&path, b"stale").unwrap();
         assert!(fetch_unless_present("http://127.0.0.1:9/unreachable", &sha, &path).is_err(), "a wrong copy is fetched again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_sasl_sets_executable_permissions_on_xpl() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fbw-installer-sasl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("sasl.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("SASLFree/64/win.xpl", opts).unwrap();
+            zip.write_all(b"win").unwrap();
+            zip.start_file("SASLFree/64/mac.xpl", opts).unwrap();
+            zip.write_all(b"mac").unwrap();
+            zip.start_file("SASLFree/data/init/initMain.lua", opts).unwrap();
+            zip.write_all(b"-- init").unwrap();
+            zip.finish().unwrap();
+        }
+        let dst = dir.join("out");
+        let n = install_sasl(&zip_path, &dst).unwrap();
+        assert_eq!(n, 3);
+        let mode = std::fs::metadata(dst.join("64/mac.xpl")).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "mac.xpl must be executable (got mode {mode:#o})");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

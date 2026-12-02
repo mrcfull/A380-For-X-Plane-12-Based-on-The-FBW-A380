@@ -341,8 +341,9 @@ mod tests {
         std::fs::create_dir_all(dir.join("XPHFBW")).unwrap();
         assert!(!cef_installed(Some(&dir)));
         std::fs::write(dir.join(XPHFBW_EXE), b"").unwrap();
-        assert!(cef_installed(Some(&dir)));
-        assert!(cef_installed(None));
+        let expects_cef = cfg!(windows) || !cfg!(feature = "native-displays");
+        assert_eq!(cef_installed(Some(&dir)), expects_cef);
+        assert_eq!(cef_installed(None), expects_cef);
         let _ = std::fs::remove_dir_all(&dir);
         if std::env::var(ENV).is_err() {
             assert!(!native_raw(false).trim().is_empty());

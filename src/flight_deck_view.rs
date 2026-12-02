@@ -21,6 +21,7 @@ use std::sync::OnceLock;
 use crate::xp::{DataRef, Xplm};
 
 const AFT_OF_DEFAULT_EYE_M: f32 = 2.5;
+const DECK_EYE_RANGE_M: f32 = 8.0;
 const DOOR_SHUT_BELOW: f32 = 0.02;
 const DOOR: &str = "fbw/cockpit/COCKPITDOOR_OPEN_ANIM";
 const DECK_DETAIL_RANGE_M: f32 = 20.0;
@@ -132,6 +133,10 @@ fn share_text(frames: u32, deck: u32, cabin: u32) -> String {
     format!("eye in flight deck {:.0}% of frames, cabin hidden {:.0}%", pct(deck), pct(cabin))
 }
 
+fn in_flight_deck_at(inside: bool, head_z: f32, default_eye_z: Option<f32>, camera_near_deck: bool) -> bool {
+    in_flight_deck(inside, head_z, default_eye_z) && camera_near_deck
+}
+
 fn in_flight_deck(inside: bool, head_z: f32, default_eye_z: Option<f32>) -> bool {
     inside && default_eye_z.is_some_and(|eye| head_z - eye < AFT_OF_DEFAULT_EYE_M)
 }
@@ -181,17 +186,6 @@ impl FlightDeckView {
         if inside && self.default_eye_z.is_none() {
             self.default_eye_z = Some(z);
         }
-        let deck = in_flight_deck(inside, z, self.default_eye_z);
-        if self.door.flatten().is_none() {
-            self.door = Some(xplm.find(DOOR));
-        }
-        let door = self.door.flatten().map(|d| xplm.get_f(d));
-        let cabin = cabin_hidden(deck, door);
-        IN_FLIGHT_DECK.store(deck, Ordering::Relaxed);
-        CABIN_HIDDEN.store(cabin, Ordering::Relaxed);
-        FRAMES.fetch_add(1, Ordering::Relaxed);
-        DECK_FRAMES.fetch_add(deck as u32, Ordering::Relaxed);
-        CABIN_FRAMES.fetch_add(cabin as u32, Ordering::Relaxed);
         let refs = *self.camera.get_or_insert_with(|| {
             [
                 "sim/graphics/view/view_x",
@@ -213,12 +207,27 @@ impl FlightDeckView {
             }
         }
         let read = |i: usize| refs[i].map(|d| xplm.get_f(d));
-        let (unseen, far) = match (self.default_eye, read(0), read(1), read(2), read(3), read(4), read(5), read(6), read(7)) {
+        let camera_and_point = match (self.default_eye, read(0), read(1), read(2), read(3), read(4), read(5), read(6), read(7)) {
             (Some(eye), Some(cx), Some(cy), Some(cz), Some(px), Some(py), Some(pz), Some(psi), Some(theta)) => {
-                let point = deck_point([px, py, pz], psi, theta, eye);
-                (deck_unseen(deck, [cx, cy, cz], point), deck_beyond(deck, [cx, cy, cz], point, DECK_FAR_RANGE_M))
+                Some(([cx, cy, cz], deck_point([px, py, pz], psi, theta, eye)))
             }
-            _ => (false, false),
+            _ => None,
+        };
+        let camera_near_deck = camera_and_point.is_none_or(|(cam, point)| !deck_beyond(false, cam, point, DECK_EYE_RANGE_M));
+        let deck = in_flight_deck_at(inside, z, self.default_eye_z, camera_near_deck);
+        if self.door.flatten().is_none() {
+            self.door = Some(xplm.find(DOOR));
+        }
+        let door = self.door.flatten().map(|d| xplm.get_f(d));
+        let cabin = cabin_hidden(deck, door);
+        IN_FLIGHT_DECK.store(deck, Ordering::Relaxed);
+        CABIN_HIDDEN.store(cabin, Ordering::Relaxed);
+        FRAMES.fetch_add(1, Ordering::Relaxed);
+        DECK_FRAMES.fetch_add(deck as u32, Ordering::Relaxed);
+        CABIN_FRAMES.fetch_add(cabin as u32, Ordering::Relaxed);
+        let (unseen, far) = match camera_and_point {
+            Some((cam, point)) => (deck_unseen(deck, cam, point), deck_beyond(deck, cam, point, DECK_FAR_RANGE_M)),
+            None => (false, false),
         };
         DECK_UNSEEN.store(unseen, Ordering::Relaxed);
         DECK_FAR.store(far, Ordering::Relaxed);
@@ -227,7 +236,7 @@ impl FlightDeckView {
 
 #[cfg(test)]
 mod tests {
-    use super::{cabin_hidden, deck_beyond, deck_point, deck_unseen, in_flight_deck, share_text, DECK_FAR_RANGE_M};
+    use super::{cabin_hidden, deck_beyond, deck_point, deck_unseen, in_flight_deck, in_flight_deck_at, share_text, DECK_EYE_RANGE_M, DECK_FAR_RANGE_M};
 
     #[test]
     fn the_perf_log_reports_the_share_of_frames_in_the_flight_deck() {
@@ -264,6 +273,9 @@ mod tests {
         assert!(!in_flight_deck(true, -26.0, Some(-29.63)), "walked back into the cabin");
         assert!(!in_flight_deck(false, -29.6, Some(-29.63)), "outside view");
         assert!(!in_flight_deck(true, -29.6, None), "no default eye yet");
+        let point = deck_point([0.0, 0.0, 0.0], 0.0, 0.0, [0.0, 2.3, -29.63]);
+        assert!(in_flight_deck_at(true, -29.6, Some(-29.63), !deck_beyond(false, [0.0, 2.3, -29.6], point, DECK_EYE_RANGE_M)));
+        assert!(!in_flight_deck_at(true, -29.6, Some(-29.63), !deck_beyond(false, [-60.0, 0.0, 0.0], point, DECK_EYE_RANGE_M)), "plugin camera moved outside while view_is_external stayed 0");
     }
 
     #[test]
